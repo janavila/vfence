@@ -916,26 +916,36 @@ async def launch(central_error=None, probe=None):
 
     loop = asyncio.get_running_loop()
 
+    from app.manual_commands import execute_manual_command, format_result, ManualCommandError
+
     async def serial_command(command):
         if command == "liberar":
             await reader.release_serial()
             print("COM liberada. Abra o Monitor Serial da Arduino IDE.", flush=True)
-        else:
+        elif command == "reconectar":
             reader.resume_serial()
             print("Reconexão solicitada. Acompanhe o log do Gateway.", flush=True)
+        else:
+            result = await execute_manual_command(reader, command)
+            print(format_result(result), flush=True)
+            if command == "help":
+                print("  liberar | reconectar | Ctrl+C encerra a Base.", flush=True)
 
     def console():
-        print("Comandos neste terminal: liberar | reconectar. Ctrl+C encerra a Base.", flush=True)
+        print("Comandos neste terminal: ping <id> [token] | status | radio | help | liberar | reconectar. Ctrl+C encerra a Base.", flush=True)
         for line in sys.stdin:
             command = line.strip().lower()
-            if command not in {"liberar", "reconectar"}:
-                if command:
-                    print("Use liberar ou reconectar.", flush=True)
+            if not command:
                 continue
             try:
                 asyncio.run_coroutine_threadsafe(serial_command(command), loop).result(timeout=12)
+            except ManualCommandError as exc:
+                print(f"Comando não concluído: {exc}", flush=True)
             except Exception:
-                print("Operação COM sem confirmação. Confira o log antes de abrir o Monitor Serial.", flush=True)
+                if command in {"liberar", "reconectar"}:
+                    print("Operação COM sem confirmação. Confira o log antes de abrir o Monitor Serial.", flush=True)
+                else:
+                    print("Comando sem confirmação. Confira o log antes de reenviar.", flush=True)
 
     if sys.stdin.isatty():
         threading.Thread(target=console, daemon=True, name="vfence-console").start()

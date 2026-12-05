@@ -1,4 +1,4 @@
-"""Local read-only monitor. No operational DB, serial or FPGA imports."""
+"""Local packet monitor and whitelisted operator commands via the existing Base."""
 from __future__ import annotations
 import csv, io, json, sqlite3
 from contextlib import closing
@@ -6,6 +6,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse, StreamingResponse
+from pydantic import BaseModel, Field
+from app.manual_commands import execute_manual_command, ManualCommandError
 from app.packet_journal import DB_PATH
 from app.packet_decoder import inspect_packet
 
@@ -73,6 +75,26 @@ def where(base,extra):
 
 @router.get('/monitor',include_in_schema=False)
 def page():return FileResponse(PAGE,headers={'Cache-Control':'no-store','Content-Security-Policy':"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'"})
+
+class ManualCommandRequest(BaseModel):
+    command: str = Field(strict=True, min_length=1, max_length=80)
+
+
+@router.post('/api/protocol-monitor/command')
+async def manual_command(body: ManualCommandRequest, request: Request):
+    # Local clients only (router dependency); additionally reject cross-origin
+    # browser writes and DNS rebinding through a non-local Host header.
+    if request.url.hostname not in ('localhost', '127.0.0.1', '::1'):
+        raise HTTPException(403, 'Comandos disponíveis somente no endereço local da Base')
+    origin = request.headers.get('origin')
+    if origin is not None and origin != str(request.base_url).rstrip('/'):
+        raise HTTPException(403, 'Origem não autorizada')
+    from app.main import reader
+    try:
+        return await execute_manual_command(reader, body.command)
+    except ManualCommandError as exc:
+        raise HTTPException(exc.status_code, str(exc)) from exc
+
 
 @router.get('/api/protocol-monitor/options')
 def options():
