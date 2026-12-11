@@ -1057,6 +1057,10 @@ class SerialReader:
                 detail = gateway_log_field("detail", data.get("detail"))
                 if detail is not None:
                     rows.append(f"Detalhe: {detail}")
+                if integrated and matched and command == "START_PROFILE_V2" and data.get("ok") is True:
+                    rows.append("Troca de perfil: SOLICITACAO ACEITA PELO GATEWAY")
+                    if data.get("state") in ("PREPARING", "COMMITTING", "VERIFYING"):
+                        rows.append("Troca de perfil: OPERACAO EM ANDAMENTO")
                 if self.terminal_detail:
                     rows.append(f"Request ID: {base_value(gateway_log_field('requestId', request_id))} | "
                                 f"Geracao Serial: {self.serial_generation}")
@@ -1526,6 +1530,9 @@ class SerialReader:
                 self._command_write_log(message, len(line) + 1, generation, "FALHOU")
                 raise
             self._command_write_log(message, len(line) + 1, self.serial_generation, "CONCLUIDA")
+            if command == "START_PROFILE_V2" and getattr(self.config, "windows_base", False):
+                terminal_emit(logger, base_block, "USB / GATEWAY | TROCA DE PERFIL",
+                              "Solicitacao enviada | Aguardando resposta do Gateway")
             try:
                 return await asyncio.wait_for(future, timeout=timeout_seconds)
             except TimeoutError:

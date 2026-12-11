@@ -138,12 +138,13 @@ async def test_fpga_tie_is_explained_without_claiming_profile_application(caplog
     instance = service([("ACK", "OK|ACK")])
     with caplog.at_level("INFO"):
         await instance.finish("VFENCE|P1|5|0", 1, "window")
-    assert "Motivo: EMPATE" in caplog.text and "Perfil recomendado: P1" in caplog.text
+    assert "Decisao: EMPATE" in caplog.text and "Perfil recomendado: P1" in caplog.text
     assert "ACK FPGA: CONFIRMADO" in caplog.text
     assert "PERFIL APLICADO" not in caplog.text and not instance.link.steps
 
 
-async def test_windows_fpga_result_is_committed_before_ack_and_recovered_once(tmp_path):
+@pytest.mark.parametrize("broken_render", [False, True])
+async def test_windows_fpga_result_is_committed_before_ack_and_recovered_once(tmp_path, monkeypatch, broken_render):
     from app.database import Database
 
     db = Database(f"sqlite:///{tmp_path / 'fpga.db'}")
@@ -152,6 +153,13 @@ async def test_windows_fpga_result_is_committed_before_ack_and_recovered_once(tm
     instance.config.windows_base = True
     instance.database = db
     wire = "VFENCE|P0|2|0"
+
+    if broken_render:
+        def fail_render(*_args, **_kwargs):
+            raise RuntimeError("simulated renderer failure")
+
+        monkeypatch.setattr("app.fpga_service.fpga_result_block", fail_render)
+        monkeypatch.setattr("app.fpga_service.terminal_block", fail_render)
 
     def records():
         with Database(f"sqlite:///{tmp_path / 'fpga.db'}").connect() as con:
@@ -281,10 +289,15 @@ async def test_evaluation_sends_persisted_pdr_and_finishes(mode, monkeypatch, ca
     assert not instance.link.steps
     assert "ACK FPGA: CONFIRMADO" in caplog.text and "[FPGA] TX" not in caplog.text
     if mode == "normal":
-        assert "Mascara: 1111 (15)" in caplog.text and "Motivo: REDUCAO DE PERFIL" in caplog.text
+        assert "Metricas validas: 4/4" in caplog.text and "Decisao: REDUCAO DE PERFIL" in caplog.text
+        assert "Amostras completas aceitas: 3" in caplog.text and "Mascara:" not in caplog.text
     elif mode == "mask7":
-        assert "Mascara: 0111 (7)" in caplog.text and "Motivo: HDOP INDISPONIVEL" in caplog.text
-        assert "Nios II: AMOSTRA ACEITA" in caplog.text and "Voto individual no RTL: NAO CONFIRMADO" in caplog.text
+        assert "Metricas validas: 3/4" in caplog.text and "Motivo: HDOP INDISPONIVEL" in caplog.text
+        assert "Nios II: AMOSTRA ACEITA" in caplog.text and "Votacao normal: INELEGIVEL" in caplog.text
+        assert "MIN 0 | PARCIAL" in caplog.text and "Amostras completas aceitas: 0" in caplog.text
+    elif mode == "critical":
+        assert caplog.text.count("Nios II: AMOSTRA ACEITA") == 1
+        assert "RESULTADO RETORNADO | ACEITACAO INDIVIDUAL NAO CONFIRMADA" in caplog.text
 
 
 async def test_release_closes_com_before_reporting_and_reconnects(monkeypatch):

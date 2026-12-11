@@ -7,7 +7,7 @@ import logging
 import math
 import re
 from collections import OrderedDict
-from datetime import datetime
+from datetime import datetime, timedelta
 from itertools import groupby
 
 from app.fpga_window import FpgaSample
@@ -204,6 +204,13 @@ def terminal_emit(logger, render, *args, level=logging.INFO, **kwargs):
     """Failure to render or emit an optional message must not interrupt transport."""
     try:
         logger.log(level, "%s", render(*args, **kwargs))
+    except Exception:
+        pass
+
+
+def terminal_print(render, *args, **kwargs):
+    try:
+        print(render(*args, **kwargs))
     except Exception:
         pass
 
@@ -553,7 +560,46 @@ def correlated_metrics(pdr_row, radio, hdop, sample: FpgaSample):
     return base_block("METRICAS CORRELACIONADAS | FPGA", *rows, collar_id=pdr_row["collar_id"])
 
 
-def fpga_sample_block(sample: FpgaSample, profile: int, response: str | None):
+def fpga_clock_block(network, profile, minutes, interval_seconds, grace, *, detail):
+    rows = ["Referencia do Gateway: VALIDADA", f"Perfil atual: P{profile}",
+            f"Intervalo de coleta: {interval_seconds} segundos", f"Janela de votacao: {minutes} minutos",
+            f"Tolerancia: {grace} segundos"]
+    if detail:
+        rows.extend((f"Sessao Gateway: {network.session} | Primeira janela: {network.first_id:016x}",
+                     f"Tick inicial: {network.first_tick} ms | RTT: {max(0, 2 * (network.uncertainty - 0.001)) * 1000:.1f} ms"))
+    return terminal_block("FPGA", "SINCRONIZACAO TEMPORAL", *rows)
+
+
+def fpga_begin_block(start, started, network, profile, ids, minutes, window_id, *, detail):
+    rows = [f"Inicio (BEGIN): {start.astimezone():%H:%M:%S}", f"Perfil atual: P{profile}",
+            f"Coleiras autorizadas ({len(ids)}): " + ", ".join(collar_label(item) for item in ids),
+            f"Duracao nominal: {minutes} minutos"]
+    if network is not None:
+        origin = start + timedelta(seconds=network.projected_start - started)
+        rows.append(f"Inicio projetado da coleta: {origin.astimezone():%H:%M:%S}")
+    if detail:
+        rows.append(f"Janela Base: {window_id}")
+    rows.extend(("Nios II: OK|BEGIN", "Estado: AGUARDANDO METRICAS"))
+    return terminal_block("FPGA", "VOTACAO", *rows, banner=True)
+
+
+def fpga_progress_block(accepted, ids, minutes, remaining):
+    rows = []
+    for minute in range(minutes):
+        complete = sum(accepted.get((minute, collar)) is True for collar in ids)
+        partial = sum(accepted.get((minute, collar)) is False for collar in ids)
+        if len(ids) == 1:
+            state = "COMPLETA" if complete else "PARCIAL" if partial else "AGUARDANDO"
+        else:
+            state = f"Completas: {complete} | Parciais: {partial} | Aguardando: {len(ids) - complete - partial}"
+        rows.append(f"MIN {minute} | {state}")
+    left, seconds = divmod(max(0, int(remaining)), 60)
+    rows.extend((f"Amostras aceitas pelo Nios II: {len(accepted)}", f"Amostras completas aceitas: {sum(accepted.values())}",
+                 f"Prazo restante estimado: {left:02d}min {seconds:02d}s"))
+    return terminal_block("FPGA", "ANDAMENTO DA VOTACAO", *rows)
+
+
+def fpga_sample_block(sample: FpgaSample, profile: int, response: str | None, *, detail=False, accepted=None):
     metrics = (("HDOP", sample.hdop_x100), ("PDR", sample.pdr_x100), ("SNR", sample.snr_x100), ("RSSI", sample.rssi_mag))
     missing = [f"{label} INDISPONIVEL" for label, value in metrics if value is None]
     if not sample.sample_count:
@@ -562,46 +608,55 @@ def fpga_sample_block(sample: FpgaSample, profile: int, response: str | None):
     if response == "OK|SAMPLE":
         status = "AMOSTRA ACEITA"
     elif response is None:
-        status = "ACEITACAO DA AMOSTRA NAO CONFIRMADA"
+        status = "ENTREGA NAO CONFIRMADA"
     elif response.startswith("VFENCE|P"):
         status = "RESULTADO RETORNADO | ACEITACAO INDIVIDUAL NAO CONFIRMADA"
     else:
         status = f"ACEITACAO NAO CONFIRMADA | {base_value(response)}"
-    label = "enviado" if response is not None else "previsto"
     rows = [
-        f"Perfil atual: P{profile}",
-        f"RSSI {label}: {_number(-sample.rssi_mag if sample.rssi_mag is not None else None, 'g', ' dBm')}",
-        f"SNR {label}: {_scaled(sample.snr_x100, ' dB')}",
-        f"PDR {label}: {_scaled(sample.pdr_x100, '%')}",
+        f"RSSI: {_number(-sample.rssi_mag, 'g', ' dBm') if sample.rssi_mag is not None else 'INDISPONIVEL'}",
+        f"SNR: {_scaled(sample.snr_x100, ' dB') if sample.snr_x100 is not None else 'INDISPONIVEL'}",
+        f"PDR: {_scaled(sample.pdr_x100, '%') if sample.pdr_x100 is not None else 'INDISPONIVEL'}",
         f"HDOP: {_scaled(sample.hdop_x100) if sample.hdop_x100 is not None else 'INDISPONIVEL'}",
-        f"Amostras: {base_value(sample.sample_count)}", f"Metricas validas: {mask.bit_count()}/4",
-        f"Mascara: {mask:04b} ({mask})", f"Nios II: {status}",
-        f"Elegibilidade normal: {'ELEGIVEL SEGUNDO OS CRITERIOS VERIFICAVEIS' if sample.valid_vote else 'INCOMPLETA'}",
+        f"Amostras de radio: {base_value(sample.sample_count)}", f"Metricas validas: {mask.bit_count()}/4",
+        f"Nios II: {status}",
+        f"Votacao normal: {'ELEGIVEL SEGUNDO A BASE' if sample.valid_vote else 'INELEGIVEL'}",
     ]
+    if response is None:
+        rows.insert(0, "Valores da tentativa")
+    if response == "OK|SAMPLE" and accepted is not None:
+        rows.append(f"Total de amostras aceitas: {len(accepted)}")
     if missing:
         rows.append("Motivo: " + " | ".join(missing))
         if sample.pdr_x100 is not None:
             rows.append("PDR disponivel para o mecanismo independente de alerta critico")
-    rows.append("Voto individual no RTL: NAO CONFIRMADO")
+    if detail:
+        rows.extend((f"Perfil atual: P{profile} | Mascara: {mask:04b} ({mask})",
+                     "Voto individual no RTL: NAO CONFIRMADO"))
     return terminal_block("FPGA", f"AMOSTRA | MINUTO {sample.minute_index}", *rows, collar_id=sample.collar_id,
                           critical=response != "OK|SAMPLE")
 
 
 _DECISION_LABELS = {
-    0: "MANUTENCAO DE PERFIL", 1: "AUMENTO DE PERFIL", 2: "REDUCAO DE PERFIL",
-    3: "ALERTA CRITICO | PERFIL MANTIDO", 4: "VOTOS INSUFICIENTES", 5: "EMPATE",
+    0: "MANTER PERFIL ATUAL", 1: "AUMENTO DE PERFIL", 2: "REDUCAO DE PERFIL",
+    3: "ALERTA CRITICO | PERFIL MANTIDO", 4: "VOTOS OU MINUTOS ELEGIVEIS INSUFICIENTES", 5: "EMPATE | PERFIL MANTIDO",
 }
 
 
-def fpga_result_block(result, previous, auto_enabled):
+def fpga_result_block(result, previous, auto_enabled, *, accepted=None, closing=None, detail=False):
+    rows = [f"Perfil anterior: P{previous}", f"Perfil recomendado: P{result['profile']}"]
+    if closing is not None:
+        rows.append(f"Encerramento: {closing}")
+    if accepted is not None:
+        rows.extend((f"Amostras aceitas pelo Nios II: {len(accepted)}",
+                     f"Amostras completas aceitas: {sum(accepted.values())}"))
+    rows.extend((f"Decisao: {_DECISION_LABELS[result['reason']]}",
+                 f"Alerta critico: {'SIM' if result['critical'] else 'NAO'}",
+                 f"Troca automatica: {'HABILITADA' if auto_enabled else 'DESATIVADA'}"))
+    if detail:
+        rows.extend((f"Janela: {result['window_id']}", f"Codigo de decisao: {result['reason']}"))
     return terminal_block(
-        "FPGA", "RESULTADO",
-        f"Janela: {result['window_id']}", f"Perfil anterior: P{previous}",
-        f"Perfil recomendado: P{result['profile']}", f"Motivo: {_DECISION_LABELS[result['reason']]}",
-        f"Codigo de decisao: {result['reason']}", f"Alerta critico: {'SIM' if result['critical'] else 'NAO'}",
-        f"Troca automatica: {'HABILITADA' if auto_enabled else 'DESATIVADA'}",
-        "Estado: VOTACAO ENCERRADA | RECOMENDACAO RECEBIDA",
-        banner=True,
+        "FPGA", "RESULTADO", *rows, banner=True,
     )
 
 

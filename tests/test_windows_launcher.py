@@ -353,7 +353,8 @@ def test_fpga_and_ack_preflight_degrade_without_changing_saved_values(monkeypatc
     assert runtime["VFENCE_FPGA_ENABLED"] == runtime["METRICS_SERIAL_ACK_ENABLED"] == "false"
     assert runtime["PDR_SERIAL_COMMIT_ENABLED"] == "false"
     assert values["VFENCE_FPGA_ENABLED"] == values["METRICS_SERIAL_ACK_ENABLED"] == "true"
-    assert "confira VFENCE_GATEWAY_CLOCK_MAP" in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert "[FPGA] FALHA | REFERENCIA TEMPORAL" in output and "Confira VFENCE_GATEWAY_CLOCK_MAP" in output
 
 
 def test_missing_quartus_during_preflight_keeps_fpga_retry_enabled(monkeypatch):
@@ -372,7 +373,9 @@ def test_empty_clock_maps_allow_diagnostics_and_keep_dev_instance(monkeypatch, t
     launcher.validate_fpga(values, runtime)
     assert runtime["VFENCE_FPGA_ENABLED"] == "true"
     assert runtime["VFENCE_JTAG_DEVICE"] == "1" and runtime["VFENCE_JTAG_INSTANCE"] == "0"
-    assert "FPGA em diagnóstico" in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert "DLLs do Quartus: LOCALIZADAS" in output and "AGUARDANDO ABERTURA JTAG E PONG" in output
+    assert "Identidade de metricas: PENDENTE" in output and "PONG CONFIRMADO" not in output
 
 
 @pytest.mark.parametrize("rejection", ["HTTP 401", "HTTP 403", "indisponível", "resposta ou endereço da Central incompatível"])

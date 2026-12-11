@@ -121,6 +121,20 @@ async def test_command_timeout_removes_pending_request():
     assert reader._pending_commands == {}
 
 
+async def test_profile_request_log_distinguishes_sent_and_accepted_from_applied(caplog):
+    reader, _, _ = make_reader(windows_base=True)
+    reader.state.status = "online"
+    with caplog.at_level(logging.INFO, logger="serial_reader"):
+        request = asyncio.create_task(reader.send_gateway_command("START_PROFILE_V2", targetProfileId=1))
+        await wait_for_writes(reader, 1)
+        await reader.process_line(app_message("command_response", requestId=1, command="START_PROFILE_V2",
+                                              ok=True, state="PREPARING"))
+        assert (await request)["state"] == "PREPARING"
+    assert "Solicitacao enviada | Aguardando resposta do Gateway" in caplog.text
+    assert "SOLICITACAO ACEITA PELO GATEWAY" in caplog.text and "OPERACAO EM ANDAMENTO" in caplog.text
+    assert "TROCA CONFIRMADA" not in caplog.text
+
+
 async def test_late_profile_reply_cannot_confirm_new_request_and_diagnostics_omit_payload(caplog):
     reader, _, _ = make_reader(terminal_detail=True)
     reader.serial_generation = 4

@@ -447,6 +447,8 @@ def usb_blaster_present():
 
 
 def validate_fpga(values, runtime):
+    from app.terminal import terminal_block, terminal_print
+
     invalid_index = False
     for key in ("VFENCE_JTAG_DEVICE", "VFENCE_JTAG_INSTANCE"):
         try:
@@ -454,7 +456,7 @@ def validate_fpga(values, runtime):
         except ValueError as error:
             runtime[key] = DEFAULTS[key]  # Settings parses these even with FPGA disabled.
             runtime["VFENCE_FPGA_ENABLED"] = "false"
-            print(f"FPGA indisponível: {error} Confira Avançadas.")
+            terminal_print(terminal_block, "FPGA", "FALHA | CONFIGURACAO JTAG", f"{error} Confira Avancadas.", critical=True)
             invalid_index = True
     if invalid_index:
         return False
@@ -472,7 +474,8 @@ def validate_fpga(values, runtime):
                 raise ValueError
     except (ValueError, AttributeError, OverflowError, KeyError, TypeError):
         runtime["VFENCE_FPGA_ENABLED"] = "false"
-        print("FPGA indisponível: confira VFENCE_GATEWAY_CLOCK_MAP e VFENCE_HDOP_CLOCK_MAP em Avançadas.")
+        terminal_print(terminal_block, "FPGA", "FALHA | REFERENCIA TEMPORAL",
+                       "Confira VFENCE_GATEWAY_CLOCK_MAP e VFENCE_HDOP_CLOCK_MAP em Avancadas.", critical=True)
         return False
     if not enabled(runtime, "VFENCE_FPGA_ENABLED"):
         return True
@@ -480,25 +483,27 @@ def validate_fpga(values, runtime):
 
     if not 1 <= len(collar_ids(values["COLLAR_IDS"])) <= MAX_GROUP_SIZE:
         runtime["VFENCE_FPGA_ENABLED"] = "false"
-        print(f"FPGA indisponível: configure de 1 a {MAX_GROUP_SIZE} coleiras para votação. Os cadastros foram preservados.")
+        terminal_print(terminal_block, "FPGA", "FALHA | COLEIRAS AUTORIZADAS",
+                       f"Configure de 1 a {MAX_GROUP_SIZE} coleiras para votacao. Os cadastros foram preservados.", critical=True)
         return False
     directory = quartus_directory(values["VFENCE_JTAG_DLL_DIR"])
     if directory is None:
-        print("FPGA: aguardando as DLLs do Quartus bin64. A Base continuará tentando.")
+        terminal_print(terminal_block, "FPGA", "INICIALIZACAO | QUARTUS",
+                       "DLLs bin64: NAO LOCALIZADAS | Base continuara tentando", critical=True)
         return False
     if not values["VFENCE_JTAG_CABLE"].strip():
         runtime["VFENCE_FPGA_ENABLED"] = "false"
-        print("FPGA indisponível: indique o cabo em Configurar FPGA.")
+        terminal_print(terminal_block, "FPGA", "FALHA | CONFIGURACAO JTAG",
+                       "Cabo nao informado. Indique o cabo em Configurar FPGA.", critical=True)
         return False
     values["VFENCE_JTAG_DLL_DIR"] = runtime["VFENCE_JTAG_DLL_DIR"] = str(directory)
     cable = usb_blaster_present()
-    from app.terminal import terminal_block
-
-    print(terminal_block("FPGA", "INICIALIZACAO", "Quartus encontrado.",
-                         "USB-Blaster detectado." if cable else "USB-Blaster nao confirmado pelo Windows.",
-                         "Estado: AGUARDANDO ABERTURA JTAG E PONG", banner=True))
+    terminal_print(terminal_block, "FPGA", "INICIALIZACAO", "DLLs do Quartus: LOCALIZADAS",
+                   "USB-Blaster: " + {True: "DETECTADO", False: "NAO DETECTADO", None: "SONDAGEM INCONCLUSIVA"}[cable],
+                   "Troca automatica: " + ("HABILITADA" if enabled(runtime, "VFENCE_FPGA_AUTO_PROFILE_ENABLED") else "DESATIVADA"),
+                   "Estado: AGUARDANDO ABERTURA JTAG E PONG", banner=True)
     if not all(runtime[key].strip() for key in ("METRICS_GATEWAY_ID", "METRICS_INSTALLATION_ID")):
-        print("FPGA em diagnóstico: confirme os IDs de métricas para votação real.")
+        terminal_print(terminal_block, "FPGA", "PRONTIDAO PARA VOTACAO", "Identidade de metricas: PENDENTE")
     return cable is not False
 
 

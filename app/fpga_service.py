@@ -19,8 +19,8 @@ from app.jtag_atlantic import IsolatedJtagAtlantic, JtagOwnerAlive, parse_result
 from app.metric_protocol import MetricSummary
 from app.pdr_protocol import PdrSummary
 from app.profile_api import ProfileReport, apply_fpga_profile
-from app.terminal import (base_value, correlated_metrics, fpga_result_block, fpga_sample_block,
-                          terminal_block, terminal_emit)
+from app.terminal import (base_value, correlated_metrics, fpga_begin_block, fpga_clock_block,
+                          fpga_progress_block, fpga_result_block, fpga_sample_block, terminal_block, terminal_emit)
 
 
 logger = logging.getLogger("vfence.fpga")
@@ -180,9 +180,6 @@ class FpgaService:
             line = await self.command("CLOSE", {"ERR|NO_WINDOW", "ERR|NO_RESULT"}, allow_result=True)
         if line not in {"ERR|NO_RESULT", "ERR|NO_WINDOW"}:
             await self.archive_result(line)
-            terminal_emit(logger, terminal_block, "FPGA", "RECUPERACAO",
-                          "Resultado anterior arquivado na reconexao",
-                          "Estado: SEM RECOMENDACAO PARA A JANELA ATUAL")
 
     async def archive_result(self, line):
         # A result on the wire has no window or producer identity.
@@ -190,6 +187,9 @@ class FpgaService:
             raise ValueError("resultado JTAG recuperado inválido")
         await self.commit_result({"at": _utc_now(), "window_id": None, "wire": line,
                                   "recovered": True}, recovering=True)
+        terminal_emit(logger, terminal_block, "FPGA", "RESULTADO RECUPERADO",
+                      "Resultado anterior arquivado", "Janela de origem: INDETERMINADA",
+                      "Estado: SEM RECOMENDACAO PARA A JANELA ATUAL")
 
     async def gateway(self):
         if self.config.mock_serial or self.reader.state.status != "online":
@@ -310,12 +310,13 @@ class FpgaService:
                     sample = batch._samples.get((minute, pdr.collar_id))
                     terminal_emit(logger, correlated_metrics, row, radio_summary, hdop, sample)
 
-    async def finish(self, line, profile, window_id):
+    async def finish(self, line, profile, window_id, *, accepted=None, closing=None):
         result = parse_result(line, profile)
         result.update(at=_utc_now(), window_id=window_id, ack=False, wire=line)
         self.status.update(result=result, window="result")
         terminal_emit(logger, fpga_result_block, result, profile,
                       getattr(self.config, "fpga_auto_profile_enabled", False),
+                      accepted=accepted, closing=closing, detail=getattr(self.config, "terminal_detail", False),
                       level=logging.WARNING if result["critical"] else logging.INFO)
         await self.commit_result(result)
         self.status.update(result={**result, "ack": True}, window="confirmed")
@@ -330,7 +331,7 @@ class FpgaService:
                               "Resultado sem confirmacao de persistencia", critical=True, level=logging.ERROR)
                 raise
             terminal_emit(logger, terminal_block, "FPGA", "PERSISTENCIA DO RESULTADO",
-                          "SQLite: COMMIT CONCLUIDO", f"Janela: {base_value(result.get('window_id'))}")
+                          "SQLite: COMMIT CONCLUIDO", "Origem: RECUPERACAO" if recovering else "Origem: VOTACAO ATUAL")
         try:
             await self.command("ACK", {"OK|ACK"})
         except Exception:
@@ -340,7 +341,14 @@ class FpgaService:
         terminal_emit(logger, terminal_block, "FPGA", "ACK DO RESULTADO",
                       "ACK FPGA: CONFIRMADO | Nios II: OK|ACK")
         if result_id is not None:
-            await asyncio.to_thread(self.database.acknowledge_windows_fpga_result, result_id)
+            try:
+                await asyncio.to_thread(self.database.acknowledge_windows_fpga_result, result_id)
+            except Exception:
+                terminal_emit(logger, terminal_block, "FPGA", "FALHA | REGISTRO DO ACK",
+                              "Nios II: OK|ACK | SQLite: ATUALIZACAO NAO CONFIRMADA",
+                              critical=True, level=logging.ERROR)
+                raise
+            terminal_emit(logger, terminal_block, "FPGA", "REGISTRO DO ACK", "SQLite: ATUALIZADO")
 
     async def pause(self, seconds=3):
         try:
@@ -395,7 +403,7 @@ class FpgaService:
         )
 
     async def accept_result(self, line, window_id, profile_report, generation, clock, start, observed, sessions,
-                            *, network=None):
+                            *, network=None, accepted=None, closing=None):
         clock_invalid = network is not None and not network.compatible(
             await self.network_window(profile_report["gatewaySessionId"])
         )
@@ -422,7 +430,7 @@ class FpgaService:
                           critical=True, level=logging.WARNING)
             await self.command("ACK", {"OK|ACK"})
             return False
-        await self.finish(line, profile_report["activeProfileId"], window_id)
+        await self.finish(line, profile_report["activeProfileId"], window_id, accepted=accepted, closing=closing)
         if network is not None and sessions and getattr(self.config, "fpga_auto_profile_enabled", False):
             await self.maybe_apply(profile_report, generation, network, sessions)
         return True
@@ -454,7 +462,8 @@ class FpgaService:
         if applied:
             self.status["gateway"] = applied
             terminal_emit(logger, terminal_block, "FPGA", "PERFIL APLICADO",
-                          f"Perfil aplicado pelo Gateway: P{applied['activeProfileId']}")
+                          f"Perfil ativo confirmado pelo Gateway: P{applied['activeProfileId']}",
+                          "Estado: TROCA CONFIRMADA")
         else:
             terminal_emit(logger, terminal_block, "FPGA", "APLICACAO NAO CONFIRMADA",
                           "Troca automatica sem confirmacao integral; aguarde nova avaliacao",
@@ -480,11 +489,23 @@ class FpgaService:
         used_sessions = {}
         observed = start
         awaiting_gateway = False
+        detail = getattr(self.config, "terminal_detail", False)
+        accepted = {}  # Terminal counters only. The operational deduplication remains in sent.
+        reported_skips = set()
+
+        def report_skip(collar, window, reason):
+            key = collar, window, reason
+            if key not in reported_skips:
+                reported_skips.add(key)
+                terminal_emit(logger, terminal_block, "FPGA", "AMOSTRA NAO ENVIADA",
+                              f"Motivo: {reason}", *((f"Referencia: {window}",) if detail else ()), collar_id=collar)
+
         self.status.update(window="collecting", window_id=window_id)
-        terminal_emit(logger, terminal_block, "FPGA", "VOTACAO", f"Perfil atual: P{profile}",
-                      f"Duracao nominal: {WINDOW_MINUTES} minutos", f"Janela Base: {window_id}",
-                      "Coleiras autorizadas: " + ", ".join(f"COL {item:03d}" for item in ids),
-                      "Nios II: OK|BEGIN | Estado: AGUARDANDO METRICAS", banner=True)
+        if network is not None:
+            terminal_emit(logger, fpga_clock_block, network, profile, WINDOW_MINUTES, MINUTE_MS // 1000,
+                          DELIVERY_GRACE_SECONDS, detail=detail)
+        terminal_emit(logger, fpga_begin_block, start, started, network, profile, ids, WINDOW_MINUTES,
+                      window_id, detail=detail)
         while not self.stop.is_set() and time.monotonic() < deadline:
             report = await self.gateway()
             if self.stop.is_set():
@@ -522,10 +543,13 @@ class FpgaService:
                 await self.reconcile()
                 return
 
-            def covers(row):
+            def covers(row, *, report_rejection=False):
                 if network is not None:
                     offset = int(row["window_id"], 16) - network.first_id
-                    return network.includes(row) and (
+                    included = network.includes(row)
+                    if not included and report_rejection:
+                        report_skip(row["collar_id"], row["window_id"], "ORIGEM INCOMPATIVEL COM A JANELA ATUAL")
+                    return included and (
                         time.monotonic() >= network.projected_start + (offset + 1) * MINUTE_MS / 1000 + network.uncertainty
                     )
                 return clock is not None and clock.contains(row, start, observed)
@@ -536,9 +560,14 @@ class FpgaService:
                                   and (not require_proven or (row.get("tx_proven") == 1
                                        and row.get("installation_id", self.config.metrics_installation_id)
                                        == self.config.metrics_installation_id))
-                                  and covers(row)]
-            available = [row for windows in reports.values() for row in windows["pdr"]
-                         if row["profile_id"] == profile and row["collar_session_id"]]
+                                  and covers(row, report_rejection=True)]
+            available = []
+            for windows in reports.values():
+                for row in windows["pdr"]:
+                    if row["profile_id"] == profile and row["collar_session_id"]:
+                        available.append(row)
+                    elif row["profile_id"] != profile:
+                        report_skip(row["collar_id"], row["window_id"], "PERFIL INCOMPATIVEL")
             if batch is None and available:
                 anchor = network.first_tick if network else min(available, key=lambda value: value["window_id"])["started_at_ms"]
                 sessions = {}
@@ -556,13 +585,18 @@ class FpgaService:
                         await self.reconcile()
                         return
                 self.samples(batch, reports, clocks, covers, network=network)
+                progress_before = len(accepted), sum(accepted.values())
                 for sample in batch.ready_samples():
                     now = time.monotonic()
                     if now >= deadline:
+                        if (sample.minute_index, sample.collar_id) not in accepted:
+                            report_skip(sample.collar_id, sample.minute_index, "PRAZO DA VOTACAO ENCERRADO")
                         break
                     key = sample.collar_id, sample.minute_index
                     identity = key if require_proven else (key, sample.valid_vote)
                     if identity in sent or (not sample.valid_vote and sample.pdr_x100 is None):
+                        if identity not in sent:
+                            report_skip(sample.collar_id, sample.minute_index, "PDR INDISPONIVEL PARA ENVIO")
                         continue
                     if require_proven and network and not sample.valid_vote:
                         minute_end = network.projected_start + (sample.minute_index + 1) * MINUTE_MS / 1000
@@ -575,9 +609,13 @@ class FpgaService:
                     try:
                         line = await self.command(sample_command(sample), {"OK|SAMPLE", "ERR|RESULT_PENDING"}, allow_result=True)
                     except Exception:
-                        terminal_emit(logger, fpga_sample_block, sample, profile, None, level=logging.WARNING)
+                        terminal_emit(logger, fpga_sample_block, sample, profile, None, detail=detail, level=logging.WARNING)
                         raise
+                    if line == "OK|SAMPLE":
+                        accepted[(sample.minute_index, sample.collar_id)] = (
+                            accepted.get((sample.minute_index, sample.collar_id), False) or sample.valid_vote)
                     terminal_emit(logger, fpga_sample_block, sample, profile, line,
+                                  detail=detail, accepted=accepted,
                                   level=logging.WARNING if line.startswith("ERR|") else logging.INFO)
                     sent.add(identity)
                     used_sessions[sample.collar_id] = batch.collar_sessions[sample.collar_id]
@@ -585,8 +623,11 @@ class FpgaService:
                         line = await self.command("RESULT", set(), allow_result=True)
                     if line != "OK|SAMPLE":
                         await self.accept_result(line, window_id, profile_report, serial_generation,
-                                                 clock, start, observed, used_sessions, network=network)
+                                                 clock, start, observed, used_sessions, network=network, accepted=accepted,
+                                                 closing="RESULTADO DISPONIVEL ANTES DO FECHAMENTO PROGRAMADO")
                         return
+                if progress_before != (len(accepted), sum(accepted.values())):
+                    terminal_emit(logger, fpga_progress_block, accepted, ids, WINDOW_MINUTES, deadline - now)
             await self.command("PING", {"PONG"}, record=False)
             await self.pause(min(3, max(0, deadline - time.monotonic())))
         if self.stop.is_set():
@@ -600,7 +641,8 @@ class FpgaService:
             return
         line = await self.command("CLOSE", set(), allow_result=True)
         await self.accept_result(line, window_id, profile_report, serial_generation,
-                                 clock, start, start + timedelta(seconds=EVALUATION_SECONDS), used_sessions, network=network)
+                                 clock, start, start + timedelta(seconds=EVALUATION_SECONDS), used_sessions,
+                                 network=network, accepted=accepted, closing="PRAZO ATINGIDO")
 
     async def run(self):
         if not self.config.fpga_enabled or not getattr(self.config, "windows_base", False):
@@ -622,36 +664,49 @@ class FpgaService:
                           "Configuracao invalida. Confira COLLAR_IDS e os mapas de tempo da FPGA",
                           critical=True, level=logging.ERROR)
             return
-        if not clocks:
-            logger.info("[FPGA] HDOP sincronizado usa identidade de janela do Gateway")
-        if not gateway_clocks:
-            logger.info("[FPGA] Referencia do Gateway sera consultada pela Serial; legados exigem mapa medido")
-        logger.info("[FPGA] PDR por ordinal de posicao fica no historico; a votacao exige TX comprovado")
+        if getattr(self.config, "terminal_detail", False):
+            if not clocks:
+                logger.info("[FPGA] HDOP sincronizado usa identidade de janela do Gateway")
+            if not gateway_clocks:
+                logger.info("[FPGA] Referencia do Gateway sera consultada pela Serial; legados exigem mapa medido")
+            logger.info("[FPGA] PDR por ordinal de posicao fica no historico; a votacao exige TX comprovado")
         retry_seconds = 3
         parked = None
+        previously_connected = False
         while not self.stop.is_set():
             if parked is not None:
                 if not parked.released():
                     await self.pause(3)
                     continue
                 parked = None
+            stage = "ABERTURA JTAG"
             try:
                 self.link = await asyncio.to_thread(self.transport, self.config)
                 terminal_emit(logger, terminal_block, "FPGA", "JTAG",
                               "Canal JTAG aberto | Estado: AGUARDANDO PONG")
+                stage = "VERIFICACAO DO NIOS II E RECUPERACAO"
                 await self.reconcile()
                 self.status.update(connection="online", error=None)
-                terminal_emit(logger, terminal_block, "FPGA", "CONEXAO",
+                terminal_emit(logger, terminal_block, "FPGA", "RECONEXAO" if previously_connected else "CONEXAO",
                               "CONECTADA | PONG CONFIRMADO", "Estado: AGUARDANDO JANELA E PERFIL", banner=True)
+                previously_connected = True
                 retry_seconds = 3
+                last_wait = None
+                stage = "AVALIACAO"
                 while not self.stop.is_set():
                     report = await self.gateway()
                     ready = report and report["state"] in SETTLED and self.config.metrics_gateway_id
                     network = await self.network_window(report["gatewaySessionId"]) if ready else None
                     if network is not None:
+                        last_wait = None
                         await self.evaluate(ids, clocks, report, gateway_clocks, network=network, require_proven=True)
                     else:
                         self.status["window"] = "waiting_clock" if ready else "waiting"
+                        wait = "REFERENCIA TEMPORAL DO GATEWAY" if ready else "PERFIL E CONTEXTO DO GATEWAY"
+                        if wait != last_wait:
+                            last_wait = wait
+                            terminal_emit(logger, terminal_block, "FPGA", "PRONTIDAO PARA VOTACAO",
+                                          f"Aguardando: {wait}")
                         await self.command("PING", {"PONG"}, record=False)
                         await self.pause()
             except JtagOwnerAlive as error:
@@ -663,7 +718,8 @@ class FpgaService:
                 self.status.update(connection="offline", window="interrupted", error=str(error))
                 if changed:
                     terminal_emit(logger, terminal_block, "FPGA", "FALHA | JTAG / NIOS II",
-                                  f"{error} | nova tentativa após intervalo", critical=True, level=logging.WARNING)
+                                  f"Etapa: {stage}", f"{error} | nova tentativa após intervalo",
+                                  critical=True, level=logging.WARNING)
             finally:
                 if self.link is not None:
                     link, self.link = self.link, None

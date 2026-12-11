@@ -15,8 +15,9 @@ import pytest
 import serial
 
 from app.database import Database, MetricSaveResult
+from app.fpga_window import FpgaSample
 from app.serial_reader import SerialReader
-from app.terminal import ALERT_RULE, BLOCK_RULE, base_value
+from app.terminal import ALERT_RULE, BLOCK_RULE, base_value, fpga_progress_block, fpga_sample_block
 from test_metric_serial_export import MetricConnection, ack, running, until
 from test_metric_summaries import RecordingHub, hdop_json, metric_rows, radio_json, serial_line
 from vfence_pc_serial import VFenceSerialClient
@@ -29,6 +30,27 @@ def telemetry(collar_id, *, valid=True):
         "gpsValid": valid, "inside": valid, "near": False, "veryNear": False,
         "hdop": 1.42 if valid else None, "rssi": -93, "snr": -3.75,
     }
+
+
+def test_fpga_sample_rendering_preserves_zero_and_only_confirms_ok_sample():
+    sample = FpgaSample(1, 2, 10000, 0, 45, None, 9)
+    normal = fpga_sample_block(sample, 0, "OK|SAMPLE", accepted={(2, 1): False})
+    assert "SNR: 0.00 dB" in normal and "HDOP: INDISPONIVEL" in normal
+    assert "AMOSTRA ACEITA" in normal and "Total de amostras aceitas: 1" in normal
+    assert "Mascara:" not in normal
+    result = fpga_sample_block(sample, 0, "VFENCE|P0|3|1", detail=True)
+    assert "Mascara: 0111 (7)" in result and "ACEITACAO INDIVIDUAL NAO CONFIRMADA" in result
+    assert "AMOSTRA ACEITA" not in result
+    assert "ENTREGA NAO CONFIRMADA" in fpga_sample_block(sample, 0, None)
+
+
+def test_fpga_progress_reports_separate_collars_and_estimated_time():
+    accepted = {(0, 1): True, (0, 2): False, (2, 2): True}
+    block = fpga_progress_block(accepted, [1, 2, 4], 5, 130.4)
+    assert "MIN 0 | Completas: 1 | Parciais: 1 | Aguardando: 1" in block
+    assert "MIN 4 | Completas: 0 | Parciais: 0 | Aguardando: 3" in block
+    assert "Amostras aceitas pelo Nios II: 3" in block and "Amostras completas aceitas: 2" in block
+    assert "Prazo restante estimado: 02min 10s" in block
 
 
 def pc(detail=False):
